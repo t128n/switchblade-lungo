@@ -12,14 +12,22 @@ static void run_for(double seconds) {
     }
 }
 
+static void move_key(CGKeyCode key, bool down, CGEventFlags flags) {
+    static CGEventSourceRef keyboard;
+    if (!keyboard) keyboard = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef event = CGEventCreateKeyboardEvent(keyboard, key, down);
+    CGEventSetFlags(event, flags);
+    CGEventPost(kCGHIDEventTap, event);
+    CFRelease(event);
+    run_for(0.015);
+}
+
 static void press(CGKeyCode key, CGEventFlags flags) {
-    for (int down = 1; down >= 0; down--) {
-        CGEventRef event = CGEventCreateKeyboardEvent(NULL, key, down);
-        CGEventSetFlags(event, flags);
-        CGEventPost(kCGHIDEventTap, event);
-        CFRelease(event);
-        run_for(0.015);
-    }
+    // macOS takes the character of an event from the keys that are down, so press Shift like a person.
+    if (flags & kCGEventFlagMaskShift) move_key(56, true, kCGEventFlagMaskShift);
+    move_key(key, true, flags);
+    move_key(key, false, flags);
+    if (flags & kCGEventFlagMaskShift) move_key(56, false, 0);
 }
 
 static void type(NSString *text) {
