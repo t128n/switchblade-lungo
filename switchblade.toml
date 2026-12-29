@@ -1,0 +1,78 @@
+schema = 1
+slug = "switchblade-lungo"
+title = "Lungo"
+description = "Expand typed abbreviations in every app"
+version = "0.0.0"
+homepage = "https://github.com/t128n/switchblade-lungo"
+icon = "textformat"
+tint = "amber"
+
+[capabilities]
+exec = true
+
+[[commands]]
+name = "toggle"
+title = "Toggle Text Expansion"
+icon = "textformat"
+keywords = ["espanso", "snippets", "expand", "lungo"]
+argv = ["switchblade-lungo", "toggle"]
+
+[[commands]]
+name = "on"
+title = "Turn On Text Expansion"
+icon = "play.fill"
+keywords = ["espanso", "snippets", "expand", "start"]
+argv = ["switchblade-lungo", "on"]
+
+[[commands]]
+name = "off"
+title = "Turn Off Text Expansion"
+icon = "pause.fill"
+keywords = ["espanso", "snippets", "expand", "stop"]
+argv = ["switchblade-lungo", "off"]
+
+[[commands]]
+name = "insert"
+title = "Insert Expansion…"
+description = "Paste a snippet by its trigger or label"
+icon = "doc.on.clipboard"
+keywords = ["espanso", "snippets", "paste"]
+mode = "paste"
+argv = ["switchblade-lungo", "print", "{snippet}"]
+
+[[commands.arguments]]
+name = "snippet"
+placeholder = "Trigger or label"
+optional = false
+
+[[commands]]
+name = "edit"
+title = "Edit Text Expansions"
+icon = "doc.text"
+keywords = ["espanso", "snippets", "config"]
+mode = "silent"
+argv = ["switchblade-lungo", "edit"]
+
+[[commands]]
+name = "status"
+title = "Text Expansion Status"
+description = "Shows whether it is on, and problems in your snippets"
+icon = "clock"
+keywords = ["espanso", "snippets", "check"]
+argv = ["switchblade-lungo", "status"]
+
+[[commands]]
+name = "login"
+title = "Toggle Text Expansion at Login"
+icon = "calendar"
+keywords = ["espanso", "snippets", "autostart", "startup"]
+argv = ["switchblade-lungo", "login"]
+
+# `switchblade ext install` cannot install programs, so this opens the instructions for the helper.
+[[commands]]
+name = "set-up"
+title = "Set Up Lungo"
+description = "Install the helper program, if a command is not found"
+icon = "globe"
+keywords = ["install", "helper", "text expansion"]
+url = "https://github.com/t128n/switchblade-lungo#install"

@@ -1,0 +1,228 @@
+/// The snippets the user wrote, read from YAML files in Espanso's format.
+namespace lungo
+
+/// The reason something failed, for the user.
+@derive(Eq, Show)
+pub struct Problem { pub text: str }
+
+/// How an all-caps trigger changes the text, with `propagate_case`.
+@derive(Copy, Eq)
+pub enum CapsStyle {
+    Uppercase
+    Capitalize
+    CapitalizeWords
+}
+
+/// Where a variable gets its value.
+@derive(Eq)
+pub enum Source {
+    Echo { text: str }
+    Clipboard
+    Random { choices: Vec<str> }
+    Date { format: str, offset: i64 }
+    Shell { cmd: str, shell: str, trim: bool }
+    Script { args: Vec<str>, trim: bool }
+    /// The text of another snippet, by its trigger.
+    Snippet { trigger: str }
+}
+
+@derive(Eq)
+pub struct Var {
+    pub name: str
+    pub source: Source
+    /// Whether `{{name}}` in the parameters stands for an earlier variable.
+    pub inject: bool = true
+}
+
+pub struct Snippet {
+    pub triggers: Vec<str> = []
+    /// Empty unless the snippet matches a pattern instead of a trigger.
+    pub regex: str = ""
+    pub replace: str = ""
+    pub label: str = ""
+    pub vars: Vec<Var> = []
+    pub left_word: bool = false
+    pub right_word: bool = false
+    pub propagate_case: bool = false
+    pub caps: CapsStyle = .Uppercase
+}
+
+/// Everything the user configured. A mistake in one snippet does not stop the others.
+pub struct Book {
+    pub snippets: Vec<Snippet> = []
+    pub globals: Vec<Var> = []
+    /// Parts of app names in which nothing expands.
+    pub ignore_apps: Vec<str> = []
+    pub problems: Vec<str> = []
+    /// Other files that the last file asked for.
+    pub imports: Vec<str> = []
+}
+
+/// Longer triggers could outgrow what Lungo remembers of the typed text.
+pub const MAX_TRIGGER: u64 = 200
+
+const UNSUPPORTED: [str; 5] = ["form", "html", "image_path", "markdown", "form_fields"]
+
+/// The text of a scalar below `id`, also of a number or `true`.
+priv fn text_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<str> {
+    scalar(doc, doc.get(id, key) ?? return .None)
+}
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId) -> Option<str> {
+    let at = doc.resolve(id) ?? return .None
+    if doc.kind(at) != .Scalar { return .None }
+    (try std.text.from_utf8_slice(doc.as_bytes(at))).ok()
+}
+
+priv fn flag_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<bool> {
+    doc.as_bool(doc.get(id, key) ?? return .None)
+}
+
+/// The items of a list below `id`.
+priv fn items_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<yaml.NodeId> {
+    let list = doc.get(id, key) ?? return []
+    let at = doc.resolve(list) ?? return []
+    if doc.kind(at) != .Seq { return [] }
+    let out: Vec<yaml.NodeId> = []
+    for i in 0..doc.child_count(at) {
+        if doc.at(at, i) is .Some(item) { out.push(doc.resolve(item) ?? item) }
+    }
+    out
+}
+
+priv fn texts_at(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items_at(doc, id, key) {
+        if scalar(doc, item) is .Some(text) { out.push(text) }
+    }
+    out
+}
+
+priv fn read_var(doc: yaml.Doc, id: yaml.NodeId) -> Var fails { Problem } {
+    let name = text_at(doc, id, "name") ?? fail Problem { text: "a variable has no name" }
+    let kind = text_at(doc, id, "type") ?? fail Problem { text: "variable '$name' has no type" }
+    let params = doc.get(id, "params") ?? id
+    let trim = flag_at(doc, params, "trim") ?? true
+    let source = match kind {
+        "echo" => Source.Echo(text_at(doc, params, "echo") ?? ""),
+        "clipboard" => Source.Clipboard,
+        "random" => {
+            let choices = texts_at(doc, params, "choices")
+            if choices.is_empty() { fail Problem { text: "variable '$name' has no choices" } }
+            Source.Random(move choices)
+        }
+        "date" => {
+            let offset = match doc.get(params, "offset") {
+                .Some(at) => doc.as_i64(at) ?? fail Problem { text: "variable '$name' needs its offset in seconds" },
+                .None => 0,
+            }
+            Source.Date { format: text_at(doc, params, "format") ?? "%Y-%m-%d", offset }
+        }
+        "shell" => {
+            let cmd = text_at(doc, params, "cmd") ?? fail Problem { text: "variable '$name' has no cmd" }
+            Source.Shell { cmd, shell: text_at(doc, params, "shell") ?? "", trim }
+        }
+        "script" => {
+            let args = texts_at(doc, params, "args")
+            if args.is_empty() { fail Problem { text: "variable '$name' has no args" } }
+            Source.Script { args: move args, trim }
+        }
+        "match" => Source.Snippet(text_at(doc, params, "trigger") ?? fail Problem { text: "variable '$name' has no trigger" }),
+        _ => fail Problem { text: "variable '$name' has the type '$kind', which Lungo does not support" },
+    }
+    Var { name, source: move source, inject: flag_at(doc, id, "inject_vars") ?? true }
+}
+
+priv fn read_snippet(doc: yaml.Doc, id: yaml.NodeId) -> Snippet fails { Problem } {
+    let triggers = texts_at(doc, id, "triggers")
+    if text_at(doc, id, "trigger") is .Some(one) { triggers.push(one) }
+    triggers.retain { t => !t.is_empty() }
+    let regex = text_at(doc, id, "regex") ?? ""
+    if triggers.is_empty() && regex.is_empty() { fail Problem { text: "a match has no trigger" } }
+    for t in triggers {
+        if t.len() > MAX_TRIGGER { fail Problem { text: "a trigger is longer than $MAX_TRIGGER bytes" } }
+    }
+    for key in UNSUPPORTED {
+        if doc.get(id, key) is .Some(_) { fail Problem { text: "Lungo does not support '$key'" } }
+    }
+    let replace = text_at(doc, id, "replace") ?? fail Problem { text: "there is no 'replace' text" }
+    let vars: Vec<Var> = []
+    for item in items_at(doc, id, "vars") { vars.push(read_var(doc, item)?) }
+    let word = flag_at(doc, id, "word") ?? false
+    Snippet {
+        triggers: move triggers,
+        regex,
+        replace,
+        label: text_at(doc, id, "label") ?? "",
+        vars: move vars,
+        left_word: word || (flag_at(doc, id, "left_word") ?? false),
+        right_word: word || (flag_at(doc, id, "right_word") ?? false),
+        propagate_case: flag_at(doc, id, "propagate_case") ?? false,
+        caps: match text_at(doc, id, "uppercase_style") ?? "" {
+            "capitalize" => .Capitalize,
+            "capitalize_words" => .CapitalizeWords,
+            _ => .Uppercase,
+        },
+    }
+}
+
+/// What to call the snippet at `id` in a problem.
+priv fn name_of(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    if text_at(doc, id, "trigger") is .Some(one) { return one }
+    let all = texts_at(doc, id, "triggers")
+    if !all.is_empty() { return all[0].clone() }
+    text_at(doc, id, "regex") ?? "a match without a trigger"
+}
+
+priv fn parse(text: str) -> yaml.Doc fails { Problem } {
+    let plain = std.text.strip_prefix(text, "\u{FEFF}") ?? text.clone()
+    try { yaml.parse(plain)? } catch {
+        yaml.Error { line, msg, .. } => fail Problem { text: "line $line: $msg" },
+    }
+}
+
+/// Adds the snippets in `text` to the book. `name` stands for the file in problems.
+pub fn Book.add_snippets(mut b: Book, name: str, text: str) {
+    b.imports = []
+    let doc = try { parse(text)? } catch {
+        Problem { text: why } => {
+            b.problems.push("$name: $why")
+            return
+        }
+    }
+    let root = doc.root_id() ?? return
+    b.imports = texts_at(doc, root, "imports")
+    for item in items_at(doc, root, "global_vars") {
+        try { b.globals.push(read_var(doc, item)?) } catch {
+            Problem { text: why } => b.problems.push("$name: $why"),
+        }
+    }
+    for item in items_at(doc, root, "matches") {
+        try { b.snippets.push(read_snippet(doc, item)?) } catch {
+            Problem { text: why } => b.problems.push("$name: '${name_of(doc, item)}': $why"),
+        }
+    }
+}
+
+/// Reads the settings in `config.yml`.
+pub fn Book.add_settings(mut b: Book, text: str) {
+    let doc = try { parse(text)? } catch {
+        Problem { text: why } => {
+            b.problems.push("config.yml: $why")
+            return
+        }
+    }
+    let root = doc.root_id() ?? return
+    for app in texts_at(doc, root, "ignore_apps") {
+        if !app.trim().is_empty() { b.ignore_apps.push(std.text.lower(app.trim())) }
+    }
+}
+
+/// Whether the user wants no expansion in the app that calls itself `app`.
+pub fn Book.ignores(b: Book, app: str) -> bool {
+    let low = std.text.lower(app)
+    for part in b.ignore_apps {
+        if low.contains(part) { return true }
+    }
+    false
+}

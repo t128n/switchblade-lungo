@@ -1,0 +1,13 @@
+# What the tests type, in every app that they use.
+matches:
+  - {trigger: ":ae", replace: "ä"}
+  - {trigger: ":face", replace: "😀"}
+  - {trigger: ":b", replace: "<b>$|$</b>"}
+  - {trigger: "teh", replace: "the", word: true, propagate_case: true}
+  - trigger: ":run"
+    replace: "[{{out}}]"
+    vars: [{name: out, type: shell, params: {cmd: "echo {{word}}"}}]
+  - trigger: ":lines"
+    replace: "one\ntwo"
+global_vars:
+  - {name: word, type: echo, params: {echo: done}}

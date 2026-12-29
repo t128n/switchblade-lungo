@@ -1,0 +1,156 @@
+/// Finds the snippet that the typed text asks for.
+namespace lungo
+
+/// How the user typed the trigger, for `propagate_case`.
+@derive(Copy, Eq)
+pub enum Case {
+    AsWritten
+    First
+    Caps
+}
+
+struct Entry {
+    trigger: str
+    snippet: u64
+    case: Case
+    left: bool
+    right: bool
+}
+
+struct Pattern {
+    regex: regex.Matcher
+    snippet: u64
+}
+
+pub struct Index {
+    priv entries: Vec<Entry> = []
+    priv patterns: Vec<Pattern> = []
+}
+
+pub struct Hit {
+    pub snippet: u64
+    /// How many characters to delete before the cursor.
+    pub erase: u64
+    pub case: Case = .AsWritten
+    /// The character that ended the word. It goes back after the text.
+    pub tail: str = ""
+    /// The named groups of a pattern.
+    pub groups: Vec<(str, str)> = []
+}
+
+/// How much typed text Lungo remembers, in bytes.
+const MEMORY: u64 = 256
+/// The characters that end a word, as in Espanso. `\u{A0}` is a space that does not break the line.
+const SEPARATORS: str = " ,;:.?!(){}[]<>'\"\u{A0}"
+
+/// The text typed since the cursor last moved, up to `MEMORY`.
+pub struct Typed { pub text: str = "" }
+
+pub fn Typed.add(mut t: Typed, c: std.text.Char) {
+    std.text.push_char(mut t.text, c)
+    if t.text.len() > MEMORY {
+        let from = std.text.floor_char_boundary(t.text, t.text.len() - MEMORY + 8)
+        t.text = t.text[from..].clone()
+    }
+}
+
+pub fn Typed.erase_last(mut t: Typed) {
+    if t.text.is_empty() { return }
+    t.text = t.text[..std.text.char_start_before(t.text, t.text.len())].clone()
+}
+
+pub fn Typed.forget(mut t: Typed) { t.text = "" }
+
+/// `text` with its first letter in upper case.
+pub fn capitalized(text: str) -> str {
+    for (at, c) in std.text.char_indices(text) {
+        if !std.text.is_alphabetic(c) { continue }
+        let out = text[..at].clone()
+        let upper: str = ""
+        std.text.push_char(mut upper, c)
+        out.push(std.text.upper(upper))
+        let next = at + upper.len()
+        out.push(text[next..])
+        return out
+    }
+    text.clone()
+}
+
+priv fn add_entry(mut x: Index, s: Snippet, snippet: u64, trigger: str, case: Case) {
+    x.entries.push(Entry { trigger: trigger.clone(), snippet, case, left: s.left_word, right: s.right_word })
+}
+
+/// Prepares the snippets for `find`. Patterns that do not work become problems.
+pub fn Index.of(mut book: Book) -> Index {
+    let x = Index {}
+    for i in 0..book.snippets.len() {
+        let s = book.snippets[i].clone()
+        for t in s.triggers {
+            add_entry(mut x, s, i, t, .AsWritten)
+            if !s.propagate_case { continue }
+            let first = capitalized(t)
+            let caps = std.text.upper(t)
+            if first != t { add_entry(mut x, s, i, first, .First) }
+            if caps != first && caps != t { add_entry(mut x, s, i, caps, .Caps) }
+        }
+        if s.regex.is_empty() { continue }
+        try {
+            x.patterns.push(Pattern { regex: regex.Matcher.compile(s.regex, regex.CompileOptions {})?, snippet: i })
+        } catch {
+            regex.Refused { why, .. } => book.problems.push("The pattern '${s.regex}' does not work: $why"),
+        }
+    }
+    x
+}
+
+pub fn Index.len(x: Index) -> u64 { x.entries.len() + x.patterns.len() }
+
+priv fn last_char(text: str) -> Option<std.text.Char> {
+    if text.is_empty() { return .None }
+    .Some(std.text.decode_char(text, std.text.char_start_before(text, text.len())).c)
+}
+
+priv fn separates(c: std.text.Char) -> bool {
+    for s in std.text.chars(SEPARATORS) {
+        if s == c { return true }
+    }
+    false
+}
+
+/// The snippet that the last typed character completed. The longest trigger wins, then the first one.
+pub fn Index.find(x: Index, typed: str) -> Option<Hit> {
+    let last = last_char(typed) ?? return .None
+    let ended = separates(last)
+    let word: view str = typed[..std.text.char_start_before(typed, typed.len())]
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..x.entries.len() {
+        let len = x.entries[i].trigger.len()
+        if len <= best_len || (x.entries[i].right && !ended) { continue }
+        let text: view str = if x.entries[i].right { word } else { typed }
+        if !text.ends_with(x.entries[i].trigger) { continue }
+        if x.entries[i].left {
+            if last_char(text[..text.len() - len]) is .Some(before) && !separates(before) { continue }
+        }
+        best = .Some(i)
+        best_len = len
+    }
+    if best is .Some(i) {
+        let e = x.entries[i].clone()
+        let tail: str = ""
+        if e.right { std.text.push_char(mut tail, last) }
+        return .Some(Hit { snippet: e.snippet, erase: std.text.char_count(e.trigger) + std.text.char_count(tail), case: e.case, tail })
+    }
+    for p in x.patterns {
+        for found in p.regex.captures_all(typed) {
+            let whole = found.get(0) ?? continue
+            if whole.hi != typed.len() || whole.lo == whole.hi { continue }
+            let groups: Vec<(str, str)> = []
+            for name in p.regex.capture_names() {
+                if found.name(name) is .Some(span) { groups.push((name.clone(), typed[span.lo..span.hi].clone())) }
+            }
+            return .Some(Hit { snippet: p.snippet, erase: std.text.char_count(typed[whole.lo..]), groups: move groups })
+        }
+    }
+    .None
+}

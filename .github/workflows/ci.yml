@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+  # The release workflow runs this on main, and publishes the helpers that it tested.
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, cpu: generic }
+          - { os: ubuntu-24.04, cpu: generic }
+          - { os: ubuntu-24.04-arm, cpu: generic }
+          - { os: windows-2025, cpu: x86-64 }
+    env:
+      BLOOD_CPU: ${{ matrix.cpu }}
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: bash ci/install-blood.sh
+      - name: Install libraries and a test desktop (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq $(cat ci/linux-packages.txt)
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - run: blood lint
+      - name: Build
+        run: |
+          asset="$(sh ci/asset-name.sh)"
+          echo "PROGRAM=dist/$asset" >> "$GITHUB_ENV"
+          mkdir -p dist && blood build --release -o "dist/$asset"
+      - name: Test the installer
+        run: bash ci/test-installer.sh "$PROGRAM"
+
+      - name: Type into an app (macOS)
+        if: runner.os == 'macOS'
+        run: bash ci/macos.sh "$PROGRAM"
+      - name: Type into an app (Linux, X11)
+        if: runner.os == 'Linux'
+        run: bash ci/linux-x11.sh "$PROGRAM"
+      - name: Type into an app (Linux, Wayland)
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe uinput
+          sudo bash ci/linux-wayland.sh "$PROGRAM"
+      - name: Type into an app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./ci/windows.ps1 -Program (Resolve-Path $env:PROGRAM)
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: helper-${{ matrix.os }}
+          path: ${{ env.PROGRAM }}
+          if-no-files-found: error
+          retention-days: 7

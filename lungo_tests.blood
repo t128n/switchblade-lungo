@@ -1,0 +1,277 @@
+namespace lungo
+
+priv fn book_of(yaml: str) -> Book {
+    let b = Book {}
+    b.add_snippets("test.yml", yaml)
+    b
+}
+
+/// Types `text` one character at a time, as the session does, and returns the first hit.
+priv fn type_out(x: Index, text: str) -> Option<Hit> {
+    let typed = Typed {}
+    for c in std.text.chars(text) {
+        typed.add(c)
+        if x.find(typed.text) is .Some(hit) { return .Some(hit) }
+    }
+    .None
+}
+
+/// What an editor shows after the user typed `text`.
+priv fn editor(yaml: str, text: str) -> str
+    needs { Host, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Problem }
+{
+    let b = book_of(yaml)
+    let x = Index.of(mut b)
+    let typed = Typed {}
+    let shown: Vec<str> = []
+    for c in std.text.chars(text) {
+        let one: str = ""
+        std.text.push_char(mut one, c)
+        shown.push(one)
+        typed.add(c)
+        if x.find(typed.text) is .Some(hit) {
+            typed.forget()
+            shown.truncate(shown.len() - hit.erase)
+            for d in std.text.chars(render(b, hit)?.text()) {
+                let two: str = ""
+                std.text.push_char(mut two, d)
+                shown.push(two)
+            }
+        }
+    }
+    std.text.join(shown, "")
+}
+
+const BASIC: str = """
+matches:
+  - trigger: ":ae"
+    replace: "ä"
+  - triggers: [":hi", ":hello"]
+    replace: "Hello"
+  - trigger: "teh"
+    replace: "the"
+    word: true
+    propagate_case: true
+  - trigger: "alh"
+    replace: "although it's late"
+    propagate_case: true
+    uppercase_style: capitalize_words
+
+"""
+
+test "a trigger expands inside other text, also with letters outside ASCII" {
+    provide { std.sys.Host, Host } {
+        assert editor(BASIC, "K:aese :hi!")? == "Käse Hello!"
+        assert editor(BASIC, "ü:ae")? == "üä"
+    }
+}
+
+test "a word trigger waits for the end of the word and keeps what ended it" {
+    provide { std.sys.Host, Host } {
+        assert editor(BASIC, "teh cat")? == "the cat"
+        assert editor(BASIC, "in teh, ateh tehx teh")? == "in the, ateh tehx teh"
+    }
+}
+
+test "propagate_case follows how the user typed the trigger" {
+    provide { std.sys.Host, Host } {
+        assert editor(BASIC, "Teh TEH ")? == "The THE "
+        assert editor(BASIC, "alh Alh ALH")? == "although it's late Although it's late Although It's Late"
+    }
+}
+
+test "the longest trigger wins" {
+    let b = book_of("matches:\n  - {trigger: 'b', replace: x}\n  - {trigger: 'ab', replace: y}\n")
+    let x = Index.of(mut b)
+    let typed = Typed { text: "ab" }
+    assert (x.find(typed.text) ?? Hit { snippet: 9, erase: 0 }).snippet == 1
+}
+
+test "backspace and cursor moves change what counts as typed" {
+    let b = book_of(BASIC)
+    let x = Index.of(mut b)
+    let typed = Typed {}
+    for c in std.text.chars(":äx") { typed.add(c) }
+    typed.erase_last()
+    typed.erase_last()
+    assert typed.text == ":"
+    for c in std.text.chars("ae") { typed.add(c) }
+    assert x.find(typed.text).is_some()
+    typed.forget()
+    typed.erase_last()
+    assert typed.text == ""
+}
+
+test "typed text stays bounded and valid" {
+    let typed = Typed {}
+    for _ in 0..1000 { for c in std.text.chars("😀") { typed.add(c) } }
+    assert typed.text.len() <= 256
+    assert typed.text.ends_with("😀")
+}
+
+test "patterns match at the cursor and fill in their groups" {
+    provide { std.sys.Host, Host } {
+        let yaml: str = "matches:\n  - regex: \":greet\\\\((?P<person>\\\\w+)\\\\)\"\n    replace: 'Hi {{person}}!'\n"
+        assert editor(yaml, "so :greet(Ana) ok")? == "so Hi Ana! ok"
+    }
+}
+
+test "the cursor mark splits the text, but not in a value" {
+    provide { std.sys.Host, Host } {
+        let b = book_of("""
+            matches:
+              - trigger: ":b"
+                replace: "<b>{{x}}$|$</b>"
+                vars:
+                  - {name: x, type: echo, params: {echo: "a$|$$b"}}
+
+            """)
+        let x = Index.of(mut b)
+        let hit = type_out(x, ":b") ?? fail std.NotFound {}
+        assert render(b, hit)? == Output { before: "<b>a$|$$b", after: "</b>" }
+    }
+}
+
+test "variables use earlier ones, shared ones and other snippets" {
+    provide { std.sys.Host, Host } {
+        let yaml: str = """
+        global_vars:
+          - {name: first, type: echo, params: {echo: Ana}}
+          - {name: full, type: echo, params: {echo: "{{first}} Ruiz"}}
+          - {name: broken, type: shell, params: {cmd: "exit 3"}}
+        matches:
+          - trigger: ":sig"
+            replace: "-- {{ full }}, {{unknown}}, \\\\{\\\\{full\\\\}\\\\}"
+          - trigger: ":two"
+            replace: "{{one}}|{{raw}}"
+            vars:
+              - {name: one, type: match, params: {trigger: ":sig"}}
+              - {name: raw, type: echo, inject_vars: false, params: {echo: "{{one}}"}}
+
+        """
+        assert editor(yaml, ":sig")? == "-- Ana Ruiz, {{unknown}}, {{full}}"
+        assert editor(yaml, ":two")? == "-- Ana Ruiz, {{unknown}}, {{full}}|{{one}}"
+    }
+}
+
+test "snippets that use each other in a circle fail" {
+    provide { std.sys.Host, Host } {
+        let yaml: str = "matches:\n  - trigger: ':a'\n    replace: '{{x}}'\n    vars: [{name: x, type: match, params: {trigger: ':a'}}]\n"
+        let why = try { editor(yaml, ":a")? } catch { Problem { text } => text }
+        assert why == "Snippets use each other in a circle"
+    }
+}
+
+@target(os: "macos")
+test "programs see earlier variables, and failures say why" {
+    provide { std.sys.Host, Host } {
+        let yaml: str = """
+        matches:
+          - trigger: ":up"
+            replace: "{{out}}{{args}}"
+            vars:
+              - {name: word, type: random, params: {choices: [hey]}}
+              - {name: out, type: shell, params: {cmd: "echo $$ESPANSO_WORD {{word}} | tr a-z A-Z"}}
+              - {name: args, type: script, params: {args: [/bin/echo, "{{word}} you"], trim: false}}
+          - trigger: ":bad"
+            replace: "{{out}}"
+            vars: [{name: out, type: shell, params: {cmd: "echo no such thing >&2; exit 1"}}]
+
+        """
+        assert editor(yaml, ":up")? == "HEY HEYhey you\n"
+        let why = try { editor(yaml, ":bad")? } catch { Problem { text } => text }
+        assert why == "Variable 'out' failed: no such thing"
+    }
+}
+
+test "a mistake in one snippet leaves the others alone" {
+    let b = book_of("""
+        matches:
+          - trigger: ":ok"
+            replace: 42
+          - trigger: ":form"
+            form: "Hi [[name]]"
+          - replace: "no trigger"
+          - {trigger: ":odd", replace: x, vars: [{name: c, type: choice}]}
+          - {regex: "(", replace: x}
+
+        """)
+    let _ = Index.of(mut b)
+    assert b.snippets.len() == 2 && b.snippets[0].replace == "42"
+    assert b.problems.len() == 4
+    assert b.problems[0] == "test.yml: ':form': Lungo does not support 'form'"
+    assert b.problems[2] == "test.yml: ':odd': variable 'c' has the type 'choice', which Lungo does not support"
+}
+
+test "broken YAML and empty files" {
+    let b = book_of("matches: [")
+    assert b.problems.len() == 1 && b.problems[0].starts_with("test.yml: line ")
+    assert book_of("").problems.is_empty()
+    assert book_of("# nothing yet\n").problems.is_empty()
+}
+
+test "settings name the apps to leave alone" {
+    let b = Book {}
+    b.add_settings("ignore_apps: [KeePassXC, '', com.apple.Terminal]\n")
+    assert b.ignores("keepassxc org.keepassxc.keepassxc")
+    assert b.ignores("Terminal com.apple.Terminal")
+    assert !b.ignores("Safari com.apple.Safari")
+    assert !Book {}.ignores("")
+}
+
+test "dates" {
+    let t = std.time.DateTime {
+        date: std.time.Date { year: 2027, month: 1, day: 3 },
+        time: std.time.TimeOfDay { hour: 0, minute: 5, second: 9, nano: 0 },
+    }
+    assert date_text("%Y-%m-%d %H:%M:%S", t, 0) == "2027-01-03 00:05:09"
+    assert date_text("%A %-d. %B %y, %I:%M %p", t, 0) == "Sunday 3. January 27, 12:05 AM"
+    assert date_text("%e|%_m|%j|%u|%w", t, 0) == " 3| 1|003|7|0"
+    // 3 January 2027 is a Sunday, and still in the last week of 2026.
+    assert date_text("%G-W%V", t, 0) == "2026-W53"
+    assert date_text("%z %s", t, 0 - 19_800) == "-0530 1798954509"
+    assert date_text("100%% %Q %", t, 0) == "100% %Q %"
+    assert date_text("ü%Fü", t, 0) == "ü2027-01-03ü"
+}
+
+test "files load in order, with links to other files" {
+    provide { std.sys.MemFs } {
+        let f = Files.within("/state", "/config")
+        std.sys.Fs.make_dir_all("/config/match/sub")?
+        std.sys.write_text("/config/config.yml", "ignore_apps: [vault]\n")?
+        std.sys.write_text("/config/match/b.yml", "matches: [{trigger: ':b', replace: B}]\nimports: ['./_shared.yml']\n")?
+        std.sys.write_text("/config/match/_shared.yml", "matches: [{trigger: ':s', replace: S}]\n")?
+        std.sys.write_text("/config/match/_unused.yml", "matches: [{trigger: ':u', replace: U}]\n")?
+        std.sys.write_text("/config/match/sub/a.yaml", "matches: [{trigger: ':a', replace: A}]\n")?
+        std.sys.write_text("/config/match/notes.txt", "nothing")?
+        let loaded = load(f)
+        assert loaded.book.problems.is_empty()
+        assert [s.replace.clone() for s in loaded.book.snippets] == ["B", "A", "S"]
+        assert loaded.book.ignores("Vault")
+
+        let before = fingerprint(f, loaded.files)
+        assert before == fingerprint(f, loaded.files)
+        std.sys.write_text("/config/match/_shared.yml", "matches: []\n")?
+        assert before != fingerprint(f, loaded.files)
+    }
+}
+
+test "print finds a snippet by trigger, label or part of either" {
+    let b = book_of("""
+        matches:
+          - {trigger: ":mail", replace: a, label: "Work address"}
+          - {trigger: ":mail2", replace: b}
+          - {trigger: ":phone", replace: c}
+
+        """)
+    assert choose(b, ":mail")? == 0
+    assert choose(b, "work ADDRESS")? == 0
+    assert choose(b, "pho")? == 2
+    let why = try { "${choose(b, "mail")?}" } catch { Problem { text } => text }
+    assert why == "2 snippets match 'mail', such as :mail, :mail2"
+}
+
+test "the login files quote the path of the program" {
+    assert launch_agent("/a & b/lungo").contains("<string>/a &amp; b/lungo</string><string>at-login</string>")
+    assert desktop_entry("/home/a b/50%/lungo").contains("Exec=\"/home/a b/50%%/lungo\" on\n")
+}

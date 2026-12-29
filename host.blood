@@ -1,0 +1,117 @@
+/// The operating system, as declared in `host/host.h`.
+namespace lungo
+
+pub shareable extern service Host {
+    priv fn start(ask: i32) -> i32 = "lungo_start";
+    priv fn wait(ms: u32, mut text: [u8]) -> i32 = "lungo_wait";
+    priv fn insert(erase: u32, text: [u8], back: u32, paste: i32, mut since: [u8], since_len: u64) -> i32 = "lungo_insert";
+    priv fn app(mut name: [u8]) -> i32 = "lungo_app";
+    priv fn clipboard(mut text: [u8]) -> i64 = "lungo_clipboard";
+    priv fn status(text: [u8], warn: i32) = "lungo_status";
+    @target(os: "windows")
+    priv fn start_session() -> i32 = "lungo_start_session";
+}
+
+/// What the user did.
+@derive(Eq)
+pub enum Event {
+    Typed { text: str }
+    Backspace
+    /// The cursor may have moved, so the text before it is unknown.
+    Moved
+    TimePassed
+    TurnOff
+    Edit
+}
+
+/// Longer text, or text with line breaks, goes through the clipboard. Typing it would be slow, and an
+/// app could take a typed line break as "send".
+const PASTE_FROM: u64 = 100
+const MAX_CLIPBOARD: u64 = 1_048_576
+
+priv fn text_of(buffer: Vec<u8>, len: i64) -> str {
+    if len <= 0 { return "" }
+    std.text.from_utf8_lossy(buffer.view_of()[..std.num.min(len.to_u64(), buffer.len())])
+}
+
+/// Starts to listen to the keyboard. `ask` lets the system ask the user for permission.
+pub fn listen(ask: bool) needs { Host } fails { Problem } {
+    match Host.start(if ask { 1 } else { 0 }) {
+        0 => (),
+        1 => fail Problem { text: "Allow Accessibility for Switchblade in System Settings › Privacy & Security, then turn it on again" },
+        2 => fail Problem { text: "Lungo found no desktop session" },
+        3 => fail Problem { text: "Wayland needs access to the keyboard devices. The README explains how to allow it" },
+        code => fail Problem { text: "The system does not let Lungo listen to the keyboard (code $code)" },
+    }
+}
+
+pub fn wait(ms: u32) -> Event needs { Host } {
+    let buffer = Vec.filled<u8>(256, 0)
+    match Host.wait(ms, mut buffer) {
+        -1 => .Backspace,
+        -2 => .Moved,
+        -3 => .TurnOff,
+        -4 => .Edit,
+        len => if len > 0 { Event.Typed(text_of(buffer, len.to_i64())) } else { .TimePassed },
+    }
+}
+
+/// Deletes `erase` characters and what the user typed after them, inserts `text`, moves the cursor `back` characters,
+/// and types the rest again. `since` is the start of that rest. Returns all of it.
+pub fn insert(erase: u64, text: str, back: u64, since: str) -> str needs { Host } fails { Problem } {
+    let paste = std.text.char_count(text) > PASTE_FROM || text.contains("\n")
+    let rest = Vec.filled<u8>(since.len() + 512, 0)
+    let bytes = std.bytes.of_str(since)
+    for i in 0..bytes.len() { rest[i] = bytes[i] }
+    let len = Host.insert(erase.to_u32(), std.bytes.of_str(text), back.to_u32(), if paste { 1 } else { 0 }, mut rest, since.len())
+    match len {
+        -1 => fail Problem { text: "The app in front does not take text from other programs" },
+        -2 => fail Problem { text: "Install wl-clipboard (Wayland) or xclip (X11) for text that your keyboard cannot type" },
+        _ => text_of(rest, len.to_i64()),
+    }
+}
+
+/// The name of the app in front, or nothing where the system does not tell.
+pub fn app_in_front() -> str needs { Host } {
+    let buffer = Vec.filled<u8>(512, 0)
+    let len = Host.app(mut buffer)
+    text_of(buffer, len.to_i64())
+}
+
+pub fn clipboard_text() -> str needs { Host } {
+    let buffer = Vec.filled<u8>(MAX_CLIPBOARD, 0)
+    let len = Host.clipboard(mut buffer)
+    text_of(buffer, len)
+}
+
+/// Shows `text` at the icon. `warn` marks the icon.
+pub fn show_status(text: str, warn: bool) needs { Host } {
+    Host.status(std.bytes.of_str(text), if warn { 1 } else { 0 })
+}
+
+/// Starts this program again as the session, so that it outlives this command.
+pub fn start_session() needs { Host, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() == .Windows {
+        // An ordinary child would die with Switchblade's job object.
+        if Host.start_session() == 0 { fail std.sys.IoError { kind: .Denied, path: "the desktop shell" } }
+        return
+    }
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut cmd, "session")
+    release(cmd)?
+}
+
+/// Starts a program without waiting for it.
+pub fn release(cmd: std.sys.Command) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true,
+    })?
+    match move child.detach() {
+        .Ok(_) => (),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: stuck, error } = move e
+            stuck.abort()
+            fail error
+        }
+    }
+}

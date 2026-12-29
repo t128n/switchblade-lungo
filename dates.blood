@@ -1,0 +1,112 @@
+/// Writes dates in the `strftime` notation that Espanso uses.
+namespace lungo
+
+/// `fill` is what pads a number: `0`, a space, or nothing after `%-`.
+priv fn pad(mut out: str, n: i64, width: u64, fill: Option<std.text.Char>) {
+    let digits: str = ""
+    std.text.push_i64(mut digits, n)
+    match fill {
+        .Some(c) => std.text.push_pad_start(mut out, digits, width, c),
+        .None => out.push(digits),
+    }
+}
+
+priv fn weekday_number(w: std.time.Weekday) -> i64 {
+    match w {
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+        .Sun => 7,
+    }
+}
+
+/// The ISO 8601 year and week. A week belongs to the year of its Thursday.
+priv fn iso_week(d: std.time.Date) -> (i64, i64) {
+    let thursday = std.time.add_days(d, 4 - weekday_number(std.time.weekday(d)))
+    (thursday.year.to_i64(), (day_of_year(thursday) - 1) / 7 + 1)
+}
+
+priv fn day_of_year(d: std.time.Date) -> i64 {
+    std.time.days_from_civil(d) - std.time.days_from_civil(std.time.Date { year: d.year, month: 1, day: 1 }) + 1
+}
+
+/// `format` with its `%` codes replaced. Codes that Lungo does not know stay as they are.
+pub fn date_text(format: str, t: std.time.DateTime, zone_s: i64) -> str {
+    let out: str = ""
+    let d = t.date
+    let week = std.time.weekday(d)
+    let hour = t.time.hour.to_i64()
+    let hour12 = (hour + 11) % 12 + 1
+    let at: u64 = 0
+    let zero: std.text.Char = '0'
+    let space: std.text.Char = ' '
+    while at < format.len() {
+        let next = std.text.decode_char(format, at)
+        at += next.len
+        if next.c != '%' || at >= format.len() {
+            std.text.push_char(mut out, next.c)
+            continue
+        }
+        let start = at - 1
+        let forced: Option<Option<std.text.Char>> = match format.byte(at) {
+            '-' => .Some(.None),
+            '_' => .Some(.Some(space)),
+            '0' => .Some(.Some(zero)),
+            _ => .None,
+        }
+        if forced is .Some(_) { at += 1 }
+        if at >= format.len() {
+            out.push(format[start..])
+            break
+        }
+        let code = std.text.decode_char(format, at)
+        at += code.len
+        let fill = forced ?? .Some(zero)
+        let blank = forced ?? .Some(space)
+        match code.c {
+            '%' => out.push("%"),
+            'n' => out.push("\n"),
+            't' => out.push("\t"),
+            'Y' => pad(mut out, d.year.to_i64(), 4, fill),
+            'y' => pad(mut out, d.year.to_i64() % 100, 2, fill),
+            'm' => pad(mut out, d.month.to_i64(), 2, fill),
+            'd' => pad(mut out, d.day.to_i64(), 2, fill),
+            'e' => pad(mut out, d.day.to_i64(), 2, blank),
+            'j' => pad(mut out, day_of_year(d), 3, fill),
+            'H' => pad(mut out, hour, 2, fill),
+            'k' => pad(mut out, hour, 2, blank),
+            'I' => pad(mut out, hour12, 2, fill),
+            'l' => pad(mut out, hour12, 2, blank),
+            'M' => pad(mut out, t.time.minute.to_i64(), 2, fill),
+            'S' => pad(mut out, t.time.second.to_i64(), 2, fill),
+            'G' => pad(mut out, iso_week(d).0, 4, fill),
+            'V' => pad(mut out, iso_week(d).1, 2, fill),
+            'u' => pad(mut out, weekday_number(week), 1, fill),
+            'w' => pad(mut out, weekday_number(week) % 7, 1, fill),
+            'B' => out.push(std.time.month_long(d.month)),
+            'b' | 'h' => out.push(std.time.month_short(d.month)),
+            'A' => out.push(std.time.weekday_long(week)),
+            'a' => out.push(std.time.weekday_short(week)),
+            'p' => out.push(if hour < 12 { "AM" } else { "PM" }),
+            'P' => out.push(if hour < 12 { "am" } else { "pm" }),
+            'F' => out.push(date_text("%Y-%m-%d", t, zone_s)),
+            'D' | 'x' => out.push(date_text("%m/%d/%y", t, zone_s)),
+            'T' | 'X' => out.push(date_text("%H:%M:%S", t, zone_s)),
+            'R' => out.push(date_text("%H:%M", t, zone_s)),
+            'r' => out.push(date_text("%I:%M:%S %p", t, zone_s)),
+            'c' => out.push(date_text("%a %b %e %H:%M:%S %Y", t, zone_s)),
+            's' => pad(mut out, std.time.days_from_civil(d) * 86_400 + hour * 3600 + t.time.minute.to_i64() * 60 + t.time.second.to_i64() - zone_s, 1, fill),
+            'z' => {
+                let minutes = (if zone_s < 0 { 0 - zone_s } else { zone_s }) / 60
+                out.push(if zone_s < 0 { "-" } else { "+" })
+                pad(mut out, minutes / 60, 2, .Some(zero))
+                pad(mut out, minutes % 60, 2, .Some(zero))
+            }
+            _ => out.push(format[start..at]),
+        }
+    }
+    out
+}

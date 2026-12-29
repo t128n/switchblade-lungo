@@ -1,0 +1,195 @@
+/// Turns a snippet into the text to insert.
+namespace lungo
+
+/// Marks where the cursor goes.
+const CURSOR: str = "$|$"
+const COMMAND_TIMEOUT_NS: u64 = 10_000_000_000
+/// How deep snippets can use other snippets.
+const MAX_DEPTH: u64 = 5
+
+/// The cursor ends up between the two parts.
+@derive(Eq, Show)
+pub struct Output {
+    pub before: str
+    pub after: str = ""
+}
+
+pub fn Output.text(o: Output) -> str { "${o.before}${o.after}" }
+
+/// The names in `{{name}}` places.
+priv fn names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while next_place(text, from) is .Some(p) {
+        out.push(text[p.name_from..p.name_to].trim())
+        from = p.to
+    }
+    out
+}
+
+@derive(Copy)
+struct Place { from: u64, name_from: u64, name_to: u64, to: u64 }
+
+/// The next `{{name}}` at or after `from`.
+priv fn next_place(text: str, from: u64) -> Option<Place> {
+    let start = from
+    while (try std.text.find_from(text, "{{", start)).ok() is .Some(open) {
+        let name_from = open + 2
+        let close = (try std.text.find_from(text, "}}", name_from)).ok() ?? return .None
+        let name = text[name_from..close].trim()
+        if !name.is_empty() && name.split(" ").len() == 1 && !name.contains("{") && !name.contains("\n") {
+            return .Some(Place { from: open, name_from, name_to: close, to: close + 2 })
+        }
+        start = open + 1
+    }
+    .None
+}
+
+/// Replaces each `{{name}}` that has a value. Values are not searched for more places.
+pub fn fill(text: str, values: Map<str, str>) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    while next_place(text, from) is .Some(p) {
+        let between = text[from..p.from].clone()
+        out.push(unescaped(between))
+        out.push(values.lookup(text[p.name_from..p.name_to].trim()) ?? text[p.from..p.to].clone())
+        from = p.to
+    }
+    let rest = text[from..].clone()
+    out.push(unescaped(rest))
+    out
+}
+
+/// `\{\{` stands for `{{`.
+priv fn unescaped(text: str) -> str { text.replace("\\{\\{", "{{").replace("\\}\\}", "}}") }
+
+priv fn in_case(text: str, case: Case, caps: CapsStyle) -> str {
+    match case {
+        .AsWritten => text.clone(),
+        .First => capitalized(text),
+        .Caps => match caps {
+            .Uppercase => std.text.upper(text),
+            .Capitalize => capitalized(text),
+            .CapitalizeWords => std.text.join([capitalized(word) for word in text.split(" ")], " "),
+        },
+    }
+}
+
+/// The text for a hit, with the character that ended the word.
+pub fn render(book: Book, hit: Hit) -> Output
+    needs { Host, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Problem }
+{
+    let s = book.snippets[hit.snippet].clone()
+    let out = expand(book, s, hit.groups, 0)?
+    let before = in_case(out.before, hit.case, s.caps)
+    // Only the first part starts a sentence.
+    let after = in_case(out.after, if hit.case == .First { .AsWritten } else { hit.case }, s.caps)
+    if s.replace.contains(CURSOR) { after.push(hit.tail) } else { before.push(hit.tail) }
+    Output { before, after }
+}
+
+priv fn expand(book: Book, s: Snippet, groups: Vec<(str, str)>, depth: u64) -> Output
+    needs { Host, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Problem }
+{
+    if depth > MAX_DEPTH { fail Problem { text: "Snippets use each other in a circle" } }
+    let values: Map<str, str> = Map.new()
+    for (name, value) in groups { values.insert(name.clone(), value.clone()) }
+    // A shared variable can run a program, so only take the ones that this snippet uses.
+    let used = names_in(s.replace)
+    for v in s.vars { used.append_move(names_in_source(v)) }
+    for i in 0..book.globals.len() {
+        // The later ones can use the earlier ones.
+        let g = book.globals[book.globals.len() - 1 - i].clone()
+        if used.contains(g.name) { used.append_move(names_in_source(g)) }
+    }
+    for g in book.globals {
+        if used.contains(g.name) { values.insert(g.name.clone(), value_of(book, g, values, depth)?) }
+    }
+    for v in s.vars { values.insert(v.name.clone(), value_of(book, v, values, depth)?) }
+
+    // Split first: a value, such as the clipboard, can contain the mark too.
+    match (try std.text.find(s.replace, CURSOR)).ok() {
+        .Some(at) => Output {
+            before: fill(s.replace[..at], values),
+            after: fill(s.replace[at + CURSOR.len()..], values),
+        },
+        .None => Output { before: fill(s.replace, values) },
+    }
+}
+
+priv fn names_in_source(v: Var) -> Vec<str> {
+    if !v.inject { return [] }
+    match v.source {
+        .Echo(text) => names_in(text),
+        .Shell { cmd, .. } => names_in(cmd),
+        .Script { args, .. } => names_in(std.text.join(args, "\n")),
+        .Random(choices) => names_in(std.text.join(choices, "\n")),
+        .Date { format, .. } => names_in(format),
+        .Clipboard | .Snippet(_) => [],
+    }
+}
+
+priv fn value_of(book: Book, v: Var, values: Map<str, str>, depth: u64) -> str
+    needs { Host, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Problem }
+{
+    let given = if v.inject { values.clone() } else { Map.new() }
+    match v.source {
+        .Echo(text) => fill(text, given),
+        .Clipboard => clipboard_text(),
+        .Random(choices) => {
+            let n = try { std.rand.below(std.rand.Bound(choices.len()))? } catch { std.os.Errno { .. } => 0 }
+            fill(choices[n], given)
+        }
+        .Date { format, offset } => {
+            let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns + offset * 1_000_000_000 }
+            let zone = std.sys.Clock.zone_offset(now) ?? 0
+            date_text(fill(format, given), std.time.at_offset(now, zone), zone)
+        }
+        .Shell { cmd, shell, trim } => run(v.name, shell_command(shell, fill(cmd, given))?, values, trim)?,
+        .Script { args, trim } => {
+            let command = std.sys.command(fill(args[0], given))
+            for i in 1..args.len() { std.sys.arg(mut command, fill(args[i], given)) }
+            run(v.name, move command, values, trim)?
+        }
+        .Snippet(trigger) => {
+            for s in book.snippets {
+                if s.triggers.contains(trigger) { return expand(book, s, [], depth + 1)?.text() }
+            }
+            fail Problem { text: "There is no snippet '$trigger'" }
+        }
+    }
+}
+
+priv fn shell_command(shell: str, cmd: str) -> std.sys.Command fails { Problem } {
+    let name = if !shell.is_empty() { shell.clone() } else if std.os.target() == .Windows { "powershell" } else { "bash" }
+    let words: Vec<str> = match name {
+        "bash" | "sh" | "zsh" | "fish" | "nu" => [name.clone(), "-c"],
+        "powershell" | "pwsh" => [name.clone(), "-NoProfile", "-Command"],
+        "cmd" => [name.clone(), "/C"],
+        "wsl" => [name.clone(), "bash", "-c"],
+        _ => fail Problem { text: "Lungo does not know the shell '$name'" },
+    }
+    let command = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut command, words[i]) }
+    std.sys.arg(mut command, cmd)
+    command
+}
+
+/// Runs a program and returns what it prints. It sees the earlier variables as `ESPANSO_NAME`.
+priv fn run(name: str, move command: std.sys.Command, values: Map<str, str>, trim: bool) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Problem }
+{
+    let env: Vec<str> = ["$key=$value" for (key, value) in std.sys.Env.vars()]
+    values.for_each { key, value => env.push("ESPANSO_${std.text.upper(key)}=$value") }
+    command.env = .Some(move env)
+    std.sys.timeout(mut command, COMMAND_TIMEOUT_NS)
+    let out = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { kind, .. } => fail Problem { text: "Variable '$name' failed: ${kind.message()}" },
+    }
+    if out.timed_out { fail Problem { text: "Variable '$name' took more than 10 seconds" } }
+    if out.status is .Code(0) {
+        return if trim { out.stdout.trim() } else { out.stdout.clone() }
+    }
+    let lines = out.stderr.trim().lines()
+    fail Problem { text: "Variable '$name' failed: ${if lines.is_empty() { "${out.status}" } else { lines[lines.len() - 1].clone() }}" }
+}

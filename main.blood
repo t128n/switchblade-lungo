@@ -1,0 +1,169 @@
+/// `switchblade-lungo`: the commands behind the Switchblade extension.
+///
+/// One background process, the session, listens to the keyboard and inserts the text. The commands
+/// start it, ask it to stop, and read what it says about itself.
+namespace lungo
+
+const USAGE: str = """
+Usage: switchblade-lungo COMMAND
+
+  toggle              turn text expansion on or off
+  on, off             turn it on or off
+  status              show whether it is on, and the first problem in your snippets
+  check               show all problems in your snippets
+  edit                open your snippets in a text editor
+  print SNIPPET       print the text of a snippet, by its trigger or label
+  login [on|off]      turn text expansion on when you log in, or stop doing so
+"""
+
+/// How long the session can take to start or stop.
+const PATIENCE_MS: u64 = 5000
+
+priv fn home() -> str needs { std.sys.Env } fails { Problem } {
+    std.sys.Env.var_non_empty("HOME") ?? fail Problem { text: "HOME is not set" }
+}
+
+priv fn files() -> Files needs { std.sys.Env } fails { Problem } {
+    let name: str = "switchblade-lungo"
+    if std.os.target() == .Windows {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? fail Problem { text: "LOCALAPPDATA is not set" }
+        let roaming = std.sys.Env.var_non_empty("APPDATA") ?? fail Problem { text: "APPDATA is not set" }
+        return Files.within(std.path.join(local, name), std.path.join(roaming, name))
+    }
+    let home = home()?
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let state = if std.os.target() == .MacOs { std.path.join(home, "Library/Application Support") } else {
+        std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(home, ".local/state")
+    }
+    Files.within(std.path.join(state, name), std.path.join(config, name))
+}
+
+priv fn is_on(f: Files) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(lock) = std.sys.Fs.try_lock_path(f.session)? else { return true }
+    lock.release()
+    false
+}
+
+/// Removes a file that may not exist.
+priv fn clear(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+/// What the session says about itself, once it says something.
+priv fn state_text(f: Files) -> str needs { std.sys.Fs } fails { Problem } {
+    let state = std.sys.Fs.read_text(f.state) ?? return ""
+    if state.starts_with("failed ") { fail Problem { text: state["failed ".len()..].clone() } }
+    std.text.strip_prefix(state, "on ") ?? ""
+}
+
+priv fn turn_on(f: Files) -> str
+    needs { Host, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, Problem }
+{
+    if is_on(f)? { return "Text expansion is on · ${state_text(f)?}" }
+    clear(f.stop)?
+    clear(f.state)?
+    start_session()?
+    for _ in 0..PATIENCE_MS / 20 {
+        let text = state_text(f)?
+        if !text.is_empty() { return "Text expansion is on · $text" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Problem { text: "Text expansion did not start" }
+}
+
+priv fn turn_off(f: Files) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.write_atomic(f.stop, "")?
+    for _ in 0..PATIENCE_MS / 20 {
+        if !is_on(f)? {
+            clear(f.stop)?
+            return "Text expansion is off"
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Problem { text: "Text expansion did not stop" }
+}
+
+priv fn check(f: Files) -> str needs { std.sys.Fs } fails { Problem } {
+    let loaded = load(f)
+    let index = Index.of(mut loaded.book)
+    if loaded.book.problems.is_empty() { return "${summary(index.len(), [])} in ${loaded.files.len()} files, no problems" }
+    fail Problem { text: std.text.join(loaded.book.problems, "\n") }
+}
+
+/// The snippet with this trigger or label, or else the only one that contains `wanted`.
+pub fn choose(book: Book, wanted: str) -> u64 fails { Problem } {
+    if wanted.is_empty() { fail Problem { text: "Type a trigger or a label" } }
+    let low = std.text.lower(wanted)
+    let near: Vec<u64> = []
+    for i in 0..book.snippets.len() {
+        let s = book.snippets[i].clone()
+        if s.triggers.contains(wanted) || std.text.lower(s.label) == low { return i }
+        let all = std.text.lower("${std.text.join(s.triggers, "\n")}\n${s.label}")
+        if !s.triggers.is_empty() && all.contains(low) { near.push(i) }
+    }
+    if near.len() == 1 { return near[0] }
+    if near.is_empty() { fail Problem { text: "There is no snippet '$wanted'" } }
+    let some = [book.snippets[i].triggers[0].clone() for i in near.slice(0, std.num.min(near.len(), 4))]
+    fail Problem { text: "${near.len()} snippets match '$wanted', such as ${std.text.join(some, ", ")}" }
+}
+
+priv fn print(f: Files, wanted: str) -> str
+    needs { Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Problem }
+{
+    let loaded = load(f)
+    render(loaded.book, Hit { snippet: choose(loaded.book, wanted)?, erase: 0 })?.text()
+}
+
+priv fn run_command(f: Files, args: Vec<str>) -> str
+    needs { Host, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } fails { std.sys.IoError, Problem }
+{
+    let value = std.text.join(args.slice(1, args.len()), " ").trim()
+    match args[0] {
+        "status" => if is_on(f)? { "Text expansion is on · ${state_text(f)?}" } else { "Text expansion is off" },
+        "check" => check(f)?,
+        "edit" => {
+            edit(f)?
+            "Your snippets are in ${f.snippets()}"
+        }
+        "print" => print(f, value)?,
+        "login" => login(value)?,
+        "on" | "off" | "toggle" => {
+            let lock = std.sys.Fs.lock_path_within(f.command, std.time.seconds(12))?
+            defer lock.release()
+            let on = if args[0] == "toggle" { !is_on(f)? } else { args[0] == "on" }
+            if on { turn_on(f)? } else { turn_off(f)? }
+        }
+        _ => fail Problem { text: "Unknown command '${args[0]}'. Try 'help'" },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Host } {
+        try {
+            let args = std.os.args()
+            if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+                std.sys.Stdio.write_out(USAGE)?
+                return 0
+            }
+            let f = files()?
+            std.sys.Fs.make_dir_all(std.path.parent(f.session) ?? ".")?
+            if args[0] == "session" { session(f)? }
+            else if args[0] == "at-login" { at_login()? }
+            else {
+                let text = run_command(f, args)?
+                // Switchblade pastes what `print` prints, so add nothing to it.
+                std.sys.Stdio.write_out(if args[0] == "print" { text } else { "$text\n" })?
+            }
+            0
+        } catch {
+            Problem { text } => {
+                std.sys.Stdio.eprintln(text)
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Lungo failed: ${std.sys.IoError { kind, path }}")
+                1
+            }
+        }
+    }
+}

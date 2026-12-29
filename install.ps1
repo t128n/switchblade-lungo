@@ -1,0 +1,37 @@
+# Installs the Lungo helper program for Windows and adds its folder to the user's Path,
+# the only place where Switchblade for Windows looks for programs.
+& {
+    $ErrorActionPreference = 'Stop'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $base = $env:LUNGO_BASE_URL
+    if (-not $base) { $base = 'https://github.com/t128n/switchblade-lungo/releases/latest/download' }
+    $asset = 'switchblade-lungo-windows-x86_64.exe'
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\switchblade-lungo'
+    $program = Join-Path $dir 'switchblade-lungo.exe'
+    New-Item -ItemType Directory -Force $dir | Out-Null
+
+    $web = New-Object Net.WebClient
+    $download = "$program.download"
+    try {
+        $web.DownloadFile("$base/$asset", $download)
+        $line = $web.DownloadString("$base/SHA256SUMS") -split "`n" | Where-Object { $_.Trim().EndsWith(" $asset") }
+        if (-not $line -or (Get-FileHash $download -Algorithm SHA256).Hash -ne ($line -split ' ')[0]) {
+            throw 'The download is damaged. Nothing was installed.'
+        }
+        # Windows cannot replace a program while it runs.
+        if (Test-Path $program) {
+            & $program off | Out-Null
+            Get-Process switchblade-lungo -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru | Wait-Process -Timeout 5
+        }
+        Move-Item -Force $download $program
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $download
+    }
+
+    $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (($path -split ';') -notcontains $dir) {
+        [Environment]::SetEnvironmentVariable('Path', (@($path, $dir) | Where-Object { $_ }) -join ';', 'User')
+        Write-Output 'Restart Switchblade so that it finds the program.'
+    }
+    Write-Output "Installed $program"
+}
