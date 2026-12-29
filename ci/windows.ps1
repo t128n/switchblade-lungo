@@ -25,6 +25,7 @@ public static class Test {
             throw new System.ComponentModel.Win32Exception();
     }
     static void Send(byte key, uint flags) { keybd_event(key, (byte)MapVirtualKeyW(key, 0), flags, UIntPtr.Zero); }
+    public static void Tap(byte key) { Send(key, 0); Send(key, 2); }
     public static void Press(char c) {
         short key = VkKeyScanW(c);
         bool shift = (key & 0x100) != 0;
@@ -63,6 +64,8 @@ function Wait-Ms($ms) {
 }
 function Expect($typed, $wanted) {
     $box.Clear()
+    [Test]::Tap(0x24) # Home, so that Lungo forgets the last test
+    Wait-Ms 100
     foreach ($c in $typed.ToCharArray()) { [Test]::Press($c); Wait-Ms 30 }
     Wait-Ms 1500
     if ($box.Text -cne $wanted) { throw "typed '$typed', got '$($box.Text)', wanted '$wanted'" }
@@ -72,6 +75,9 @@ Wait-Ms 1000
 [Windows.Forms.Clipboard]::SetText('keep me')
 Expect 'k:aese' 'käse'
 Expect 'Teh cat, ateh teh.' 'The cat, ateh the.'
+[Test]::Tap(0x14) # Caps Lock
+Expect 'tEH cat ' 'The CAT '
+[Test]::Tap(0x14)
 Expect 'hi :face!' 'hi 😀!'
 Expect ':bx' '<b>x</b>'
 Expect 'a:linesb' "aone`r`ntwob"

@@ -69,11 +69,34 @@ static bool is_modifier(UINT key) {
     }
 }
 
+// The modifier keys at the key press that on_key reads. That may have waited in the queue, so asking Windows
+// what is down now would be too late.
+static bool held[256];
+
+static void look_at_modifiers(void) {
+    static const int keys[] = {VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN};
+    for (size_t i = 0; i < ARRAYSIZE(keys); i++) held[keys[i]] = down(keys[i]);
+}
+
+static void follow_modifier(const RAWKEYBOARD *raw) {
+    bool right = raw->Flags & RI_KEY_E0;
+    UINT key = raw->VKey;
+    if (key == VK_SHIFT) key = raw->MakeCode == 0x36 ? VK_RSHIFT : VK_LSHIFT;
+    else if (key == VK_CONTROL) key = right ? VK_RCONTROL : VK_LCONTROL;
+    else if (key == VK_MENU) key = right ? VK_RMENU : VK_LMENU;
+    held[key & 0xff] = !(raw->Flags & RI_KEY_BREAK);
+}
+
 static void on_key(const RAWKEYBOARD *raw) {
-    if (raw->ExtraInformation == OWN_EVENT || (raw->Flags & RI_KEY_BREAK) || raw->VKey == 0xff || is_modifier(raw->VKey)) return;
-    bool control = down(VK_CONTROL), alt = down(VK_MENU);
+    if (raw->ExtraInformation == OWN_EVENT || raw->VKey == 0xff) return;
+    if (is_modifier(raw->VKey)) {
+        follow_modifier(raw);
+        return;
+    }
+    if (raw->Flags & RI_KEY_BREAK) return;
+    bool shift = held[VK_LSHIFT] || held[VK_RSHIFT], control = held[VK_LCONTROL] || held[VK_RCONTROL], alt = held[VK_LMENU] || held[VK_RMENU];
     // Ctrl and Alt together are AltGr, which types characters.
-    if (down(VK_LWIN) || down(VK_RWIN) || control != alt) {
+    if (held[VK_LWIN] || held[VK_RWIN] || control != alt) {
         happened(MOVED, 0);
         return;
     }
@@ -85,7 +108,7 @@ static void on_key(const RAWKEYBOARD *raw) {
     if (raw->VKey == VK_PACKET) unit = raw->MakeCode; // a program or a touch keyboard typed this character
     else {
         BYTE keys[256] = {0};
-        keys[VK_SHIFT] = down(VK_SHIFT) ? 0x80 : 0;
+        keys[VK_SHIFT] = shift ? 0x80 : 0;
         keys[VK_CONTROL] = control ? 0x80 : 0;
         keys[VK_MENU] = alt ? 0x80 : 0;
         keys[VK_CAPITAL] = GetKeyState(VK_CAPITAL) & 1;
@@ -176,6 +199,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM w, LPARAM l) {
 
 static void CALLBACK on_foreground(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object, LONG child, DWORD thread, DWORD time) {
     (void)hook, (void)event, (void)window, (void)object, (void)child, (void)thread, (void)time;
+    look_at_modifiers(); // Windows does not tell what happened on the lock screen
     happened(MOVED, 0);
 }
 
@@ -190,6 +214,7 @@ int32_t lungo_start(int32_t ask) {
     RAWINPUTDEVICE devices[] = {{1, 6, RIDEV_INPUTSINK, icon.window}, {1, 2, RIDEV_INPUTSINK, icon.window}};
     if (!RegisterRawInputDevices(devices, 2, sizeof *devices)) return NOT_POSSIBLE;
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, on_foreground, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    look_at_modifiers();
     icon.taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     icon.data = (NOTIFYICONDATAW){.cbSize = sizeof icon.data, .hWnd = icon.window, .uID = 1,
                                   .uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP, .uCallbackMessage = WM_ICON};
