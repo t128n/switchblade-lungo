@@ -1,7 +1,7 @@
 /// Expands typed abbreviations on macOS, Windows and Linux, for Switchblade.
 Package {
     name: "switchblade-lungo"
-    version: "0.0.0"
+    version: "0.1.0"
     entry: "lungo.main"
     deps: [Dep { name: "yaml", source: .Blood, caps: [] }, Dep { name: "regex", source: .Blood, caps: [] }]
     ffi: Ffi {
