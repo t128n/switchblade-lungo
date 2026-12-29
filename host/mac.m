@@ -18,11 +18,14 @@ static size_t copy_text(NSString *text, uint8_t *out, size_t cap) {
 }
 
 // What happened since the last call of lungo_wait. NSString for typed text, NSNumber for an Event.
+// The thread of the event tap adds to it, so lock it.
 static NSMutableArray *events;
 
 static void happened(id what) {
-    if ([what isKindOfClass:NSNumber.class] && [events.lastObject isEqual:what] && [what intValue] != BACKSPACE) return;
-    [events addObject:what];
+    @synchronized(events) {
+        if ([what isKindOfClass:NSNumber.class] && [events.lastObject isEqual:what] && [what intValue] != BACKSPACE) return;
+        [events addObject:what];
+    }
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
                                     windowNumber:0 context:nil subtype:0 data1:0 data2:0]
              atStart:NO];
@@ -40,6 +43,7 @@ static bool moves_cursor(CGKeyCode key) {
 
 static CFMachPortRef tap;
 
+// macOS holds each key back until this returns.
 static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
     (void)proxy, (void)context;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
@@ -132,12 +136,18 @@ int32_t lungo_start(int32_t ask) {
         events = [NSMutableArray new];
         CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown) |
                            CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventOtherMouseDown);
-        // Listen-only, so a slow snippet cannot hold up the keyboard.
-        tap = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap, kCGEventTapOptionListenOnly, mask, on_event, NULL);
+        // A listen-only tap gets no keys without the Input Monitoring permission. This one only needs Accessibility.
+        tap = CGEventTapCreate(kCGSessionEventTap, kCGTailAppendEventTap, kCGEventTapOptionDefault, mask, on_event, NULL);
         if (!tap) return NOT_POSSIBLE;
-        CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-        CFRelease(source);
+        // On its own thread, so that a slow snippet does not hold up the keyboard.
+        NSThread *thread = [[NSThread alloc] initWithBlock:^{
+            CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap, 0);
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+            CFRelease(source);
+            CFRunLoopRun();
+        }];
+        thread.qualityOfService = NSQualityOfServiceUserInteractive;
+        [thread start];
         [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
                                                                     object:nil
                                                                      queue:nil
@@ -163,15 +173,21 @@ static bool run_event(NSDate *until) {
     }
 }
 
+static id next_happened(void) {
+    @synchronized(events) {
+        id first = events.firstObject;
+        if (first) [events removeObjectAtIndex:0];
+        return first;
+    }
+}
+
 int32_t lungo_wait(uint32_t ms, uint8_t *text, size_t cap) {
     @autoreleasepool {
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
-        bool more;
-        do more = run_event(events.count ? NSDate.distantPast : end);
-        while (events.count == 0 && (more || end.timeIntervalSinceNow > 0));
-        if (events.count == 0) return TIME_PASSED;
-        id first = events.firstObject;
-        [events removeObjectAtIndex:0];
+        id first;
+        while (!(first = next_happened())) {
+            if (!run_event(end) && end.timeIntervalSinceNow <= 0) return TIME_PASSED;
+        }
         if ([first isKindOfClass:NSNumber.class]) return [first intValue];
         return (int32_t)copy_text(first, text, cap);
     }

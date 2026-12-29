@@ -76,6 +76,7 @@ int main(int argc, char **argv) {
         run_for(2);
         if (!NSApp.active) return printf("FAIL: the test window is not in front\n"), 1;
 
+        printf("permissions: accessibility %d, input monitoring %d, post %d\n", AXIsProcessTrusted(), CGPreflightListenEventAccess(), CGPreflightPostEventAccess());
         run(program, @"on");
         run_for(0.5);
         NSPasteboard *board = NSPasteboard.generalPasteboard;
