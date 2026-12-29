@@ -43,36 +43,42 @@ static bool moves_cursor(CGKeyCode key) {
 
 static CFMachPortRef tap;
 
-// macOS holds each key back until this returns.
-static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
-    (void)proxy, (void)context;
+static void notice(CGEventType type, CGEventRef event) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         happened(@(MOVED));
         CGEventTapEnable(tap, true);
-        return event;
+        return;
     }
-    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == OWN_EVENT) return event;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == OWN_EVENT) return;
     if (type != kCGEventKeyDown) { // a mouse button
         happened(@(MOVED));
-        return event;
+        return;
     }
     CGKeyCode key = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     bool shortcut = CGEventGetFlags(event) & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl);
     if (key == kVK_Delete && !shortcut && !(CGEventGetFlags(event) & kCGEventFlagMaskAlternate)) {
         happened(@(BACKSPACE));
-        return event;
+        return;
     }
     if (shortcut || key == kVK_Delete || moves_cursor(key)) {
         happened(@(MOVED));
-        return event;
+        return;
     }
     UniChar typed[16];
     UniCharCount count = 0;
     CGEventKeyboardGetUnicodeString(event, 16, &count, typed);
     // Function keys have characters in a private area. A dead key has none until the next key.
-    if (count == 0) return event;
+    if (count == 0) return;
     if (typed[0] < 0x20 || typed[0] == 0x7f || (typed[0] >= 0xf700 && typed[0] <= 0xf8ff)) happened(@(MOVED));
     else happened([NSString stringWithCharacters:typed length:count]);
+}
+
+// macOS holds each key back until this returns.
+static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
+    (void)proxy, (void)context;
+    @autoreleasepool {
+        notice(type, event);
+    }
     return event;
 }
 
