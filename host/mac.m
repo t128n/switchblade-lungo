@@ -20,15 +20,20 @@ static size_t copy_text(NSString *text, uint8_t *out, size_t cap) {
 // What happened since the last call of lungo_wait. NSString for typed text, NSNumber for an Event.
 // The thread of the event tap adds to it, so lock it.
 static NSMutableArray *events;
+// While lungo_insert types, letters of the user only go into `events`, not to the app. The same lock protects it.
+static bool holding;
 
-static void happened(id what) {
+// Returns `holding` as it was at this event.
+static bool happened(id what) {
+    bool held;
     @synchronized(events) {
-        if ([what isKindOfClass:NSNumber.class] && [events.lastObject isEqual:what] && [what intValue] != BACKSPACE) return;
-        [events addObject:what];
+        held = holding;
+        if (![what isEqual:@(MOVED)] || ![events.lastObject isEqual:what]) [events addObject:what];
     }
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
                                     windowNumber:0 context:nil subtype:0 data1:0 data2:0]
              atStart:NO];
+    return held;
 }
 
 static bool moves_cursor(CGKeyCode key) {
@@ -43,43 +48,45 @@ static bool moves_cursor(CGKeyCode key) {
 
 static CFMachPortRef tap;
 
-static void notice(CGEventType type, CGEventRef event) {
+// Returns true if the app must not get the event.
+static bool notice(CGEventType type, CGEventRef event) {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         happened(@(MOVED));
         CGEventTapEnable(tap, true);
-        return;
+        return false;
     }
-    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == OWN_EVENT) return;
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == OWN_EVENT) return false;
     if (type != kCGEventKeyDown) { // a mouse button
         happened(@(MOVED));
-        return;
+        return false;
     }
     CGKeyCode key = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
     bool shortcut = CGEventGetFlags(event) & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl);
     if (key == kVK_Delete && !shortcut && !(CGEventGetFlags(event) & kCGEventFlagMaskAlternate)) {
-        happened(@(BACKSPACE));
-        return;
+        return happened(@(BACKSPACE));
     }
     if (shortcut || key == kVK_Delete || moves_cursor(key)) {
         happened(@(MOVED));
-        return;
+        return false;
     }
     UniChar typed[16];
     UniCharCount count = 0;
     CGEventKeyboardGetUnicodeString(event, 16, &count, typed);
     // Function keys have characters in a private area. A dead key has none until the next key.
-    if (count == 0) return;
-    if (typed[0] < 0x20 || typed[0] == 0x7f || (typed[0] >= 0xf700 && typed[0] <= 0xf8ff)) happened(@(MOVED));
-    else happened([NSString stringWithCharacters:typed length:count]);
+    if (count == 0) return false;
+    if (typed[0] < 0x20 || typed[0] == 0x7f || (typed[0] >= 0xf700 && typed[0] <= 0xf8ff)) {
+        happened(@(MOVED));
+        return false;
+    }
+    return happened([NSString stringWithCharacters:typed length:count]);
 }
 
 // macOS holds each key back until this returns.
 static CGEventRef on_event(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context) {
     (void)proxy, (void)context;
     @autoreleasepool {
-        notice(type, event);
+        return notice(type, event) ? NULL : event;
     }
-    return event;
 }
 
 @interface LungoIcon : NSObject
@@ -285,6 +292,19 @@ static void return_clipboard(NSInteger ours) {
     before = nil;
 }
 
+// Starts or stops to hold back letters, at a moment when all earlier ones are in `since`. Returns false, and does not
+// hold them, if the user did something else.
+static bool hold(bool start, uint8_t *since, size_t cap, size_t *len) {
+    for (;;) {
+        bool go = lungo_catch_up(since, cap, len);
+        @synchronized(events) {
+            if (go && events.count) continue;
+            holding = start && go;
+            return go;
+        }
+    }
+}
+
 int32_t lungo_insert(uint32_t erase, const uint8_t *text, size_t len, uint32_t back, int32_t paste, uint8_t *since, size_t cap, size_t since_len) {
     @autoreleasepool {
         if (IsSecureEventInputEnabled()) return NOT_TAKEN; // a password field
@@ -293,7 +313,7 @@ int32_t lungo_insert(uint32_t erase, const uint8_t *text, size_t len, uint32_t b
         NSString *insert = string(text, len);
         NSInteger ours = paste ? lend_clipboard(insert) : 0;
         CGKeyCode v = key_for_v();
-        bool go = lungo_catch_up(since, cap, &since_len);
+        bool go = hold(true, since, cap, &since_len);
         if (go) {
             erase += lungo_count(since, since_len);
             for (uint32_t i = 0; i < erase; i++) press(source, kVK_Delete, 0);
@@ -301,16 +321,26 @@ int32_t lungo_insert(uint32_t erase, const uint8_t *text, size_t len, uint32_t b
             else type(source, insert);
         }
         if (go && paste) {
+            go = hold(false, since, cap, &since_len);
             [NSThread sleepForTimeInterval:PASTE_SECONDS];
-            if (back || since_len) {
-                int64_t more = lungo_typed_meanwhile(since, cap, &since_len);
-                for (int64_t i = 0; i < more; i++) press(source, kVK_Delete, 0);
-                go = more >= 0;
+            if (go && (back || since_len)) {
+                // What they typed during the sleep is behind the text now, but belongs behind `since`.
+                size_t had = since_len;
+                go = hold(true, since, cap, &since_len) && since_len >= had;
+                for (uint32_t i = go ? lungo_count(since + had, since_len - had) : 0; i > 0; i--) press(source, kVK_Delete, 0);
             }
         }
         if (go) {
             for (uint32_t i = 0; i < back; i++) press(source, kVK_LeftArrow, kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn);
-            type(source, string(since, since_len));
+            size_t typed = 0;
+            do {
+                type(source, string(since + typed, since_len - typed));
+                typed = since_len;
+            } while (holding && lungo_catch_up(since, cap, &since_len) && since_len > typed);
+            if (holding && hold(false, since, cap, &since_len) && since_len > typed) type(source, string(since + typed, since_len - typed));
+        }
+        @synchronized(events) {
+            holding = false;
         }
         if (paste) return_clipboard(ours);
         CFRelease(source);
