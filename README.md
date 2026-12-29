@@ -156,7 +156,7 @@ Limits:
 - A trigger does not expand when you end it with Enter or Tab, because by then the text may be sent.
 - Password fields on macOS hide what you type from other programs. Windows and Linux do not, so use `ignore_apps` there.
 - Windows does not let Lungo type into programs that run as administrator.
-- On Wayland, Lungo holds your keyboard back for some milliseconds while it types.
+- On macOS and Wayland, Lungo holds your keyboard back for some milliseconds while it types.
 - On Wayland with several keyboard layouts, Lungo uses the first one. Use a trigger that is the same on all of them.
 - On Linux, a picture on the clipboard is lost when a snippet needs the clipboard for a character that the keyboard cannot type.
 
